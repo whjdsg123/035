@@ -1,9 +1,10 @@
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 import uuid
+import json
 
-from models import Order, ServiceCategory, CustomerProfile, WorkerProfile, Review, Transaction, CustomerPreference
+from models import Order, ServiceCategory, CustomerProfile, WorkerProfile, Review, Transaction, CustomerPreference, ServiceReport
 from config import Config
 
 
@@ -365,3 +366,255 @@ class OrderService:
             result[pref.preference_type].append(pref.value)
         
         return result
+    
+    def reject_order(self, order_id: int, reason: str, rejected_by: str) -> Order:
+        order = self.db.query(Order).filter(Order.id == order_id).first()
+        if not order:
+            raise ValueError("订单不存在")
+        
+        if order.status not in ['pending', 'confirmed', 'assigned']:
+            raise ValueError(f"订单状态为{order.status}，无法拒单")
+        
+        order.status = 'rejected'
+        order.cancellation_reason = reason
+        order.cancelled_at = datetime.utcnow()
+        
+        return order
+    
+    def pause_service(self, order_id: int, reason: str, paused_by: str) -> Order:
+        order = self.db.query(Order).filter(Order.id == order_id).first()
+        if not order:
+            raise ValueError("订单不存在")
+        
+        if order.status != 'in_progress':
+            raise ValueError(f"订单状态为{order.status}，无法暂停")
+        
+        order.status = 'paused'
+        order.internal_notes = f"{order.internal_notes or ''}\n[{paused_by} 暂停原因: {reason}]"
+        
+        return order
+    
+    def resume_service(self, order_id: int) -> Order:
+        order = self.db.query(Order).filter(Order.id == order_id).first()
+        if not order:
+            raise ValueError("订单不存在")
+        
+        if order.status != 'paused':
+            raise ValueError(f"订单状态为{order.status}，无法恢复")
+        
+        order.status = 'in_progress'
+        
+        return order
+    
+    def reschedule_order(self, order_id: int, 
+                         new_start_time: datetime,
+                         new_end_time: datetime,
+                         rescheduled_by: str,
+                         price_adjustment: Optional[float] = None) -> tuple:
+        order = self.db.query(Order).filter(Order.id == order_id).first()
+        if not order:
+            raise ValueError("订单不存在")
+        
+        if order.status in ['completed', 'reviewed', 'cancelled', 'rejected']:
+            raise ValueError(f"订单状态为{order.status}，无法改期")
+        
+        if new_end_time <= new_start_time:
+            raise ValueError("结束时间必须晚于开始时间")
+        
+        old_start_time = order.scheduled_start_time
+        old_end_time = order.scheduled_end_time
+        
+        service_category = self.db.query(ServiceCategory).filter(
+            ServiceCategory.id == order.service_category_id
+        ).first()
+        
+        old_duration = (old_end_time - old_start_time).total_seconds() / 3600
+        new_duration = (new_end_time - new_start_time).total_seconds() / 3600
+        
+        old_price = order.base_price
+        
+        if service_category.unit == 'hour':
+            new_base_price = service_category.base_price * new_duration
+        else:
+            new_base_price = service_category.base_price
+        
+        if price_adjustment is not None:
+            new_total = new_base_price + price_adjustment + order.additional_charges - order.discount_amount
+        else:
+            new_total = new_base_price + order.additional_charges - order.discount_amount
+        
+        if new_total < 0:
+            new_total = 0
+        
+        price_difference = new_total - order.total_amount
+        
+        order.scheduled_start_time = new_start_time
+        order.scheduled_end_time = new_end_time
+        order.base_price = new_base_price
+        
+        if price_difference > 0:
+            order.total_amount = new_total
+        
+        return order, {
+            'old_start_time': old_start_time,
+            'old_end_time': old_end_time,
+            'old_price': old_price,
+            'new_price': new_base_price,
+            'price_difference': price_difference,
+            'rescheduled_by': rescheduled_by
+        }
+    
+    def create_service_report(self, order_id: int, worker_id: int,
+                               service_content: str,
+                               service_start_time: Optional[datetime] = None,
+                               service_end_time: Optional[datetime] = None,
+                               work_performed: Optional[str] = None,
+                               issues_encountered: Optional[str] = None,
+                               recommendations: Optional[str] = None,
+                               customer_present: bool = True,
+                               additional_charges_reason: Optional[str] = None,
+                               consumables_used: Optional[Dict[str, Any]] = None) -> ServiceReport:
+        order = self.db.query(Order).filter(Order.id == order_id).first()
+        if not order:
+            raise ValueError("订单不存在")
+        
+        if order.status not in ['completed', 'reviewed']:
+            raise ValueError(f"订单状态为{order.status}，无法创建服务报告")
+        
+        existing_report = self.db.query(ServiceReport).filter(
+            ServiceReport.order_id == order_id
+        ).first()
+        if existing_report:
+            raise ValueError("该订单已有服务报告")
+        
+        if order.worker_id != worker_id:
+            raise ValueError("只有该订单的家政员可以创建服务报告")
+        
+        actual_duration = 0
+        if service_start_time and service_end_time:
+            actual_duration = int((service_end_time - service_start_time).total_seconds() / 60)
+        
+        report = ServiceReport(
+            order_id=order_id,
+            worker_id=worker_id,
+            customer_id=order.customer_id,
+            service_start_time=service_start_time,
+            service_end_time=service_end_time,
+            actual_duration_minutes=actual_duration,
+            service_content=service_content,
+            work_performed=work_performed,
+            issues_encountered=issues_encountered,
+            recommendations=recommendations,
+            customer_present=customer_present,
+            additional_charges_reason=additional_charges_reason,
+            consumables_used=json.dumps(consumables_used, ensure_ascii=False) if consumables_used else None,
+            status='draft'
+        )
+        
+        self.db.add(report)
+        self.db.flush()
+        
+        return report
+    
+    def submit_service_report(self, report_id: int) -> ServiceReport:
+        report = self.db.query(ServiceReport).filter(ServiceReport.id == report_id).first()
+        if not report:
+            raise ValueError("服务报告不存在")
+        
+        if report.status != 'draft':
+            raise ValueError(f"服务报告状态为{report.status}，无法提交")
+        
+        report.status = 'submitted'
+        
+        return report
+    
+    def approve_service_report(self, report_id: int, reviewer_id: int,
+                                review_notes: Optional[str] = None) -> ServiceReport:
+        report = self.db.query(ServiceReport).filter(ServiceReport.id == report_id).first()
+        if not report:
+            raise ValueError("服务报告不存在")
+        
+        if report.status != 'submitted':
+            raise ValueError(f"服务报告状态为{report.status}，无法审核")
+        
+        report.status = 'approved'
+        report.reviewed_by = reviewer_id
+        report.review_notes = review_notes
+        report.reviewed_at = datetime.utcnow()
+        
+        return report
+    
+    def reject_service_report(self, report_id: int, reviewer_id: int,
+                               review_notes: str) -> ServiceReport:
+        report = self.db.query(ServiceReport).filter(ServiceReport.id == report_id).first()
+        if not report:
+            raise ValueError("服务报告不存在")
+        
+        if report.status != 'submitted':
+            raise ValueError(f"服务报告状态为{report.status}，无法审核")
+        
+        report.status = 'rejected'
+        report.reviewed_by = reviewer_id
+        report.review_notes = review_notes
+        report.reviewed_at = datetime.utcnow()
+        
+        return report
+    
+    def get_service_report(self, report_id: int) -> Optional[ServiceReport]:
+        return self.db.query(ServiceReport).filter(ServiceReport.id == report_id).first()
+    
+    def get_order_service_report(self, order_id: int) -> Optional[ServiceReport]:
+        return self.db.query(ServiceReport).filter(ServiceReport.order_id == order_id).first()
+    
+    def get_worker_service_reports(self, worker_id: int, status: Optional[str] = None,
+                                     limit: int = 50, offset: int = 0) -> List[ServiceReport]:
+        query = self.db.query(ServiceReport).filter(ServiceReport.worker_id == worker_id)
+        if status:
+            query = query.filter(ServiceReport.status == status)
+        return query.order_by(ServiceReport.created_at.desc()).offset(offset).limit(limit).all()
+    
+    def deduplicate_preferences(self, customer_id: int) -> int:
+        from sqlalchemy import func
+        
+        preferences = self.db.query(
+            CustomerPreference.preference_type,
+            CustomerPreference.value,
+            func.min(CustomerPreference.id).label('keep_id'),
+            func.count(CustomerPreference.id).label('count')
+        ).filter(
+            CustomerPreference.customer_id == customer_id
+        ).group_by(
+            CustomerPreference.preference_type,
+            CustomerPreference.value
+        ).having(
+            func.count(CustomerPreference.id) > 1
+        ).all()
+        
+        removed_count = 0
+        for pref in preferences:
+            duplicates = self.db.query(CustomerPreference).filter(
+                CustomerPreference.customer_id == customer_id,
+                CustomerPreference.preference_type == pref.preference_type,
+                CustomerPreference.value == pref.value,
+                CustomerPreference.id != pref.keep_id
+            ).all()
+            
+            for dup in duplicates:
+                self.db.delete(dup)
+                removed_count += 1
+        
+        self.db.flush()
+        return removed_count
+    
+    def deduplicate_all_preferences(self) -> int:
+        from sqlalchemy import func, distinct
+        
+        customer_ids = self.db.query(
+            distinct(CustomerPreference.customer_id)
+        ).all()
+        
+        total_removed = 0
+        for (customer_id,) in customer_ids:
+            total_removed += self.deduplicate_preferences(customer_id)
+        
+        return total_removed

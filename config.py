@@ -47,3 +47,11 @@ class Config:
         {'name': '地毯清洗机', 'equipment_type': 'carpet_cleaner', 'min_skill_level': 2},
         {'name': '高压水枪', 'equipment_type': 'pressure_washer', 'min_skill_level': 2}
     ]
+    
+    BALANCE_LOCK_EXPIRE_HOURS = 24
+    
+    REFUND_REQUEST_DAYS_LIMIT = 7
+    
+    EMAIL_RETRY_INTERVALS = [5, 15, 60]
+    
+    SERVICE_REPORT_DUE_HOURS = 24

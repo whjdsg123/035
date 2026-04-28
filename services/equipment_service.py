@@ -310,3 +310,118 @@ class EquipmentService:
         return self.db.query(EquipmentUsage).filter(
             EquipmentUsage.worker_id == worker_id
         ).order_by(EquipmentUsage.start_time.desc()).offset(offset).limit(limit).all()
+    
+    def check_equipment_conflict_db(self, equipment_id: int,
+                                     start_time: datetime,
+                                     end_time: datetime,
+                                     exclude_reservation_id: Optional[int] = None) -> bool:
+        from sqlalchemy import and_, or_
+        
+        query = self.db.query(EquipmentReservation).filter(
+            EquipmentReservation.equipment_id == equipment_id,
+            EquipmentReservation.status.in_(['reserved', 'in_use'])
+        )
+        
+        if exclude_reservation_id:
+            query = query.filter(EquipmentReservation.id != exclude_reservation_id)
+        
+        conflict = query.filter(
+            or_(
+                and_(
+                    EquipmentReservation.reserved_start_time < end_time,
+                    EquipmentReservation.reserved_end_time > start_time
+                ),
+                and_(
+                    EquipmentReservation.reserved_start_time >= start_time,
+                    EquipmentReservation.reserved_start_time < end_time
+                ),
+                and_(
+                    EquipmentReservation.reserved_end_time > start_time,
+                    EquipmentReservation.reserved_end_time <= end_time
+                )
+            )
+        ).first()
+        
+        return conflict is not None
+    
+    def get_available_equipment_for_time(self, start_time: datetime,
+                                           end_time: datetime,
+                                           equipment_type: Optional[str] = None,
+                                           min_skill_level: Optional[int] = None) -> List[Equipment]:
+        from sqlalchemy import and_, or_
+        
+        subquery = self.db.query(EquipmentReservation.equipment_id).filter(
+            EquipmentReservation.status.in_(['reserved', 'in_use']),
+            or_(
+                and_(
+                    EquipmentReservation.reserved_start_time < end_time,
+                    EquipmentReservation.reserved_end_time > start_time
+                ),
+                and_(
+                    EquipmentReservation.reserved_start_time >= start_time,
+                    EquipmentReservation.reserved_start_time < end_time
+                ),
+                and_(
+                    EquipmentReservation.reserved_end_time > start_time,
+                    EquipmentReservation.reserved_end_time <= end_time
+                )
+            )
+        ).subquery()
+        
+        query = self.db.query(Equipment).filter(
+            Equipment.id.not_in(subquery),
+            Equipment.status.in_(['available', 'reserved'])
+        )
+        
+        if equipment_type:
+            query = query.filter(Equipment.equipment_type == equipment_type)
+        
+        if min_skill_level:
+            query = query.filter(Equipment.min_skill_level <= min_skill_level)
+        
+        return query.all()
+    
+    def reserve_equipment_optimized(self, equipment_id: int, order_id: int, worker_id: int,
+                                     reserved_start_time: datetime, 
+                                     reserved_end_time: datetime) -> EquipmentReservation:
+        equipment = self.db.query(Equipment).filter(
+            Equipment.id == equipment_id
+        ).first()
+        if not equipment:
+            raise ValueError("设备不存在")
+        
+        if equipment.status == 'maintenance':
+            raise ValueError("该设备正在维护中，无法预约")
+        
+        has_skill, current_skill = self.check_worker_skill(worker_id, equipment_id)
+        if not has_skill:
+            raise ValueError(f"家政员技能等级不足，需要等级{equipment.min_skill_level}，当前等级{current_skill}")
+        
+        order = self.db.query(Order).filter(Order.id == order_id).first()
+        if not order:
+            raise ValueError("订单不存在")
+        
+        if order.worker_id != worker_id:
+            raise ValueError("该订单不属于此家政员")
+        
+        if reserved_end_time <= reserved_start_time:
+            raise ValueError("结束时间必须晚于开始时间")
+        
+        if self.check_equipment_conflict_db(equipment_id, reserved_start_time, reserved_end_time):
+            raise ValueError("该设备在该时间段已被预约")
+        
+        reservation = EquipmentReservation(
+            equipment_id=equipment_id,
+            order_id=order_id,
+            worker_id=worker_id,
+            reserved_start_time=reserved_start_time,
+            reserved_end_time=reserved_end_time,
+            status='reserved'
+        )
+        
+        equipment.status = 'reserved'
+        
+        self.db.add(reservation)
+        self.db.flush()
+        
+        return reservation

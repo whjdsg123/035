@@ -322,22 +322,92 @@ class NotificationService:
         now = datetime.utcnow()
         
         messages = self.db.query(Message).filter(
-            Message.scheduled_send_time <= now,
-            Message.is_email_sent == False
+            Message.is_email_sent == False,
+            Message.email_retry_count < Message.email_max_retries
+        ).filter(
+            (Message.scheduled_send_time <= now) | 
+            (Message.next_retry_at <= now)
         ).all()
         
         sent_count = 0
         for message in messages:
             user = self.db.query(User).filter(User.id == message.user_id).first()
             if user and user.email:
-                sent = self.send_email(user.email, message.title, message.content)
-                if sent:
-                    message.is_email_sent = True
-                    message.email_sent_at = now
-                    sent_count += 1
+                try:
+                    sent = self.send_email(user.email, message.title, message.content)
+                    if sent:
+                        message.is_email_sent = True
+                        message.email_sent_at = now
+                        message.email_last_error = None
+                        message.next_retry_at = None
+                        sent_count += 1
+                    else:
+                        self._handle_email_failure(message, now)
+                except Exception as e:
+                    self._handle_email_failure(message, now, str(e))
         
         self.db.flush()
         return sent_count
+    
+    def _handle_email_failure(self, message: Message, now: datetime, error_msg: Optional[str] = None):
+        message.email_retry_count += 1
+        message.email_last_error = error_msg or "发送失败"
+        
+        if message.email_retry_count < message.email_max_retries:
+            retry_intervals = Config.EMAIL_RETRY_INTERVALS
+            retry_index = min(message.email_retry_count - 1, len(retry_intervals) - 1)
+            retry_minutes = retry_intervals[retry_index]
+            message.next_retry_at = now + timedelta(minutes=retry_minutes)
+        else:
+            message.next_retry_at = None
+    
+    def get_failed_emails(self) -> List[Message]:
+        return self.db.query(Message).filter(
+            Message.is_email_sent == False,
+            Message.email_retry_count >= Message.email_max_retries
+        ).order_by(Message.created_at.desc()).all()
+    
+    def retry_failed_email(self, message_id: int) -> tuple:
+        message = self.db.query(Message).filter(Message.id == message_id).first()
+        if not message:
+            raise ValueError("消息不存在")
+        
+        if message.is_email_sent:
+            return True, "邮件已成功发送"
+        
+        user = self.db.query(User).filter(User.id == message.user_id).first()
+        if not user or not user.email:
+            raise ValueError("用户不存在或无邮箱")
+        
+        now = datetime.utcnow()
+        
+        try:
+            sent = self.send_email(user.email, message.title, message.content)
+            if sent:
+                message.is_email_sent = True
+                message.email_sent_at = now
+                message.email_last_error = None
+                message.next_retry_at = None
+                self.db.flush()
+                return True, "发送成功"
+            else:
+                return False, "发送失败"
+        except Exception as e:
+            return False, f"发送失败: {str(e)}"
+    
+    def reset_email_retry(self, message_id: int) -> Message:
+        message = self.db.query(Message).filter(Message.id == message_id).first()
+        if not message:
+            raise ValueError("消息不存在")
+        
+        message.email_retry_count = 0
+        message.email_last_error = None
+        message.next_retry_at = datetime.utcnow()
+        message.is_email_sent = False
+        message.email_sent_at = None
+        
+        self.db.flush()
+        return message
     
     def send_order_status_notification(self, order_id: int, status: str) -> List[Message]:
         order = self.db.query(Order).filter(Order.id == order_id).first()

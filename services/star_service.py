@@ -298,3 +298,53 @@ class StarService:
         self.db.flush()
         
         return review
+    
+    def demote_worker_star(self, worker_id: int, reviewer_id: int,
+                            new_star: int, reason: str) -> WorkerProfile:
+        if new_star < 1 or new_star > 5:
+            raise ValueError("星级必须在1-5之间")
+        
+        reviewer = self.db.query(User).filter(
+            User.id == reviewer_id,
+            User.role.in_(['manager', 'admin'])
+        ).first()
+        if not reviewer:
+            raise ValueError("只有经理或管理员可以执行降星操作")
+        
+        worker = self.db.query(WorkerProfile).filter(
+            WorkerProfile.id == worker_id
+        ).first()
+        if not worker:
+            raise ValueError("家政员不存在")
+        
+        if worker.star_rating <= new_star:
+            raise ValueError(f"当前星级({worker.star_rating})不高于目标星级({new_star})，无需降星")
+        
+        old_star = worker.star_rating
+        worker.star_rating = new_star
+        
+        audit_service = None
+        try:
+            from services.audit_service import AuditService
+            audit_service = AuditService(self.db)
+            audit_service.log_action(
+                user_id=reviewer_id,
+                action='worker_demote_star',
+                resource_type='worker_profile',
+                resource_id=worker_id,
+                old_values={'star_rating': old_star},
+                new_values={'star_rating': new_star, 'reason': reason}
+            )
+        except ImportError:
+            pass
+        
+        self.db.flush()
+        return worker
+    
+    def get_worker_demotion_history(self, worker_id: int):
+        from models import AuditLog
+        return self.db.query(AuditLog).filter(
+            AuditLog.resource_type == 'worker_profile',
+            AuditLog.resource_id == worker_id,
+            AuditLog.action == 'worker_demote_star'
+        ).order_by(AuditLog.created_at.desc()).all()

@@ -116,7 +116,7 @@ class Order(Base):
     worker_id = Column(Integer, ForeignKey('worker_profiles.id'))
     service_category_id = Column(Integer, ForeignKey('service_categories.id'), nullable=False)
     
-    status = Column(String(20), default='pending')  # pending, confirmed, assigned, in_progress, completed, cancelled, reviewed
+    status = Column(String(20), default='pending')  # pending, confirmed, assigned, in_progress, paused, rejected, completed, cancelled, reviewed
     service_address = Column(String(255), nullable=False)
     scheduled_start_time = Column(DateTime, nullable=False)
     scheduled_end_time = Column(DateTime, nullable=False)
@@ -293,6 +293,11 @@ class Message(Base):
     is_email_sent = Column(Boolean, default=False)
     email_sent_at = Column(DateTime)
     
+    email_retry_count = Column(Integer, default=0)
+    email_max_retries = Column(Integer, default=3)
+    email_last_error = Column(Text)
+    next_retry_at = Column(DateTime)
+    
     related_order_id = Column(Integer, ForeignKey('orders.id'))
     related_type = Column(String(50))  # appointment, reschedule, service_report, etc.
     
@@ -319,3 +324,98 @@ class TodoItem(Base):
     
     completed_at = Column(DateTime)
     created_at = Column(DateTime, default=datetime.utcnow)
+
+
+class ServiceReport(Base):
+    __tablename__ = 'service_reports'
+    
+    id = Column(Integer, primary_key=True)
+    order_id = Column(Integer, ForeignKey('orders.id'), nullable=False, unique=True)
+    worker_id = Column(Integer, ForeignKey('worker_profiles.id'), nullable=False)
+    customer_id = Column(Integer, ForeignKey('customer_profiles.id'), nullable=False)
+    
+    service_start_time = Column(DateTime)
+    service_end_time = Column(DateTime)
+    actual_duration_minutes = Column(Integer, default=0)
+    
+    service_content = Column(Text, nullable=False)
+    work_performed = Column(Text)
+    issues_encountered = Column(Text)
+    recommendations = Column(Text)
+    
+    customer_present = Column(Boolean, default=True)
+    customer_signature = Column(Text)
+    
+    additional_charges_reason = Column(Text)
+    consumables_used = Column(Text)
+    
+    status = Column(String(20), default='draft')  # draft, submitted, approved, rejected
+    reviewed_by = Column(Integer, ForeignKey('users.id'))
+    review_notes = Column(Text)
+    reviewed_at = Column(DateTime)
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class BalanceLock(Base):
+    __tablename__ = 'balance_locks'
+    
+    id = Column(Integer, primary_key=True)
+    customer_id = Column(Integer, ForeignKey('customer_profiles.id'), nullable=False)
+    order_id = Column(Integer, ForeignKey('orders.id'), unique=True, nullable=False)
+    
+    lock_token = Column(String(64), unique=True, nullable=False)
+    amount = Column(Float, nullable=False)
+    
+    status = Column(String(20), default='active')  # active, released, expired
+    acquired_at = Column(DateTime, default=datetime.utcnow)
+    expires_at = Column(DateTime, nullable=False)
+    released_at = Column(DateTime)
+    
+    version = Column(Integer, default=1)
+
+
+class RefundRequest(Base):
+    __tablename__ = 'refund_requests'
+    
+    id = Column(Integer, primary_key=True)
+    order_id = Column(Integer, ForeignKey('orders.id'), nullable=False)
+    customer_id = Column(Integer, ForeignKey('customer_profiles.id'), nullable=False)
+    
+    refund_amount = Column(Float, nullable=False)
+    refund_reason = Column(Text, nullable=False)
+    evidence_urls = Column(Text)
+    
+    status = Column(String(20), default='pending')  # pending, approved, rejected, processing, completed
+    reviewer_id = Column(Integer, ForeignKey('users.id'))
+    review_notes = Column(Text)
+    reviewed_at = Column(DateTime)
+    
+    transaction_id = Column(Integer, ForeignKey('transactions.id'))
+    
+    created_at = Column(DateTime, default=datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+
+class AuditLog(Base):
+    __tablename__ = 'audit_logs'
+    
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey('users.id'))
+    user_role = Column(String(20))
+    
+    action = Column(String(100), nullable=False)
+    resource_type = Column(String(50))
+    resource_id = Column(Integer)
+    
+    old_values = Column(Text)
+    new_values = Column(Text)
+    
+    ip_address = Column(String(50))
+    user_agent = Column(String(255))
+    
+    request_path = Column(String(255))
+    request_method = Column(String(10))
+    
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
